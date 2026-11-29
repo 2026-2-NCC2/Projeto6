@@ -1,4 +1,17 @@
-require('dotenv').config();
+// Lê server/.env de qualquer pasta (server/config.js). Executada direto, a API para logo com uma
+// mensagem clara se a configuração for inválida, em vez de cair num valor padrão sem avisar.
+const config = require('./config');
+config.carregar();
+if (require.main === module) {
+  try {
+    config.configBanco();
+    config.portaApi();
+  } catch (erro) {
+    if (!(erro instanceof config.ErroConfiguracao)) throw erro;
+    console.error(`Configuração inválida (${config.ARQUIVO_ENV}):\n${erro.message}`);
+    process.exit(1);
+  }
+}
 
 const express = require('express');
 const cors = require('cors');
@@ -8,7 +21,7 @@ const path = require('path');
 const fs = require('fs');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = config.portaApi();
 
 // Garante que o diretório de uploads exista no projeto
 const uploadsDir = path.join(__dirname, 'uploads');
@@ -16,14 +29,26 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-app.use(cors());
+const db = require('./db');
+const { criarSessoes } = require('./sessao');
+const sessoes = criarSessoes(db);
+const { criarPedidos, ErroPedido } = require('./pedidos');
+const { SQL_NUNCA_REPASSADO, SQL_EM_REPASSE, novoCodigo } = require('./repasse');
+// requireUserRole é declarada mais abaixo neste arquivo (declaração de função, disponível aqui).
+const pedidos = criarPedidos({ db, requireUserRole: (...args) => requireUserRole(...args) });
+
+// Só os endereços locais do site (ou os de CORS_ORIGINS) usam a API pelo navegador, com cookie.
+app.use(sessoes.protegerOrigem);
+app.use(cors(sessoes.corsOptions));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 // Disponibiliza as imagens publicamente via URL
 app.use('/uploads', express.static(uploadsDir));
 
-const db = require('./db');
+// Identifica o usuário pelo cookie de sessão e protege as gravações (sessão + token CSRF).
+app.use(sessoes.carregarSessao);
+app.use(sessoes.protegerGravacoes);
 
 function positiveInteger(value) {
   const parsed = Number(value);
@@ -95,7 +120,9 @@ function eventInputError(body) {
   return null;
 }
 
-async function requireOrganizer(organizerId, res) {
+// aprovada: a ação exige conta aprovada pela administração (etapa 6). Rascunhos não exigem.
+async function requireOrganizer(organizerId, res, { aprovada = false } = {}) {
+  if (!sessoes.exigirPropriaConta(res, organizerId)) return false;
   const [rows] = await db.execute(
     'SELECT id FROM usuario WHERE id = ? AND tipo_perfil = 2',
     [organizerId],
@@ -104,6 +131,16 @@ async function requireOrganizer(organizerId, res) {
     res.status(403).json({ error: 'É necessário usar uma conta de organizador cadastrada.' });
     return false;
   }
+  if (aprovada && !sessoes.exigirAprovacao(res)) return false;
+  return true;
+}
+
+// Situações que só a rota de cancelamento (com estorno) pode aplicar.
+function statusDeEventoProibido(status, res) {
+  if (status !== 'Cancelado') return false;
+  res.status(409).json({
+    error: 'Para cancelar um evento, use "Cancelar evento": o cancelamento também estorna quem pagou.',
+  });
   return true;
 }
 
@@ -187,6 +224,8 @@ function eventFromRow(row) {
     status: row.status,
     image: row.image || '/images/asset-5.jpg',
     description: row.description || '',
+    // Motivo do cancelamento (etapa 6); null se o evento não foi cancelado.
+    cancelReason: row.cancelReason || null,
     suppliers: [],
   };
 }
@@ -226,7 +265,8 @@ const eventSelect = `
          preco_base AS price,
          status,
          imagem_capa_url AS image,
-         descricao AS description
+         descricao AS description,
+         motivo_cancelamento AS cancelReason
     FROM evento`;
 
 app.get('/api/eventos', async (req, res) => {
@@ -272,7 +312,9 @@ app.post('/api/eventos', async (req, res) => {
   let connection;
   let uploadedImage;
   try {
-    if (!(await requireOrganizer(organizerId, res))) return;
+    if (statusDeEventoProibido(req.body.status, res)) return;
+    // Publicar exige conta aprovada; rascunho pode ser feito enquanto a aprovação não sai.
+    if (!(await requireOrganizer(organizerId, res, { aprovada: req.body.status === 'Publicado' }))) return;
     connection = await db.getConnection();
     await connection.beginTransaction();
     const {
@@ -326,16 +368,21 @@ app.put('/api/eventos/:id', async (req, res) => {
   let uploadedImage;
   let previousImage;
   try {
-    if (!(await requireOrganizer(organizerId, res))) return;
+    if (statusDeEventoProibido(req.body.status, res)) return;
+    if (!(await requireOrganizer(organizerId, res, { aprovada: req.body.status === 'Publicado' }))) return;
     connection = await db.getConnection();
     await connection.beginTransaction();
     const [events] = await connection.execute(
-      'SELECT imagem_capa_url AS image FROM evento WHERE id = ? AND organizador_id = ? FOR UPDATE',
+      'SELECT imagem_capa_url AS image, status FROM evento WHERE id = ? AND organizador_id = ? FOR UPDATE',
       [eventId, organizerId],
     );
     if (!events.length) {
       await connection.rollback();
       return res.status(404).json({ error: 'Evento não encontrado para este organizador.' });
+    }
+    if (events[0].status === 'Cancelado') {
+      await connection.rollback();
+      return res.status(409).json({ error: 'Este evento foi cancelado e não pode mais ser editado.' });
     }
     previousImage = events[0].image;
     const {
@@ -388,6 +435,7 @@ app.get('/api/testar-conexao', async (req, res) => {
 app.get('/api/usuarios/:id', async (req, res) => {
   try {
       const { id } = req.params;
+      if (!sessoes.exigirPropriaConta(res, id)) return;
 
       const [rows] = await db.execute(
           `SELECT
@@ -424,6 +472,7 @@ app.get('/api/usuarios/:id', async (req, res) => {
 app.put('/api/usuarios/:id', async (req, res) => {
   try {
       const { id } = req.params;
+      if (!sessoes.exigirPropriaConta(res, id)) return;
       const { nome, email } = req.body;
 
       if (!nome || !email) {
@@ -468,6 +517,7 @@ app.post('/api/usuarios/:id/foto', async (req, res) => {
     if (!id) {
       return res.status(400).json({ error: 'Informe um ID de usuário válido.' });
     }
+    if (!sessoes.exigirPropriaConta(res, id)) return;
     if (!fotoBase64) {
       return res.status(400).json({ error: 'Nenhuma foto fornecida.' });
     }
@@ -533,6 +583,7 @@ app.delete('/api/usuarios/:id/foto', async (req, res) => {
     if (!id) {
       return res.status(400).json({ error: 'Informe um ID de usuário válido.' });
     }
+    if (!sessoes.exigirPropriaConta(res, id)) return;
 
     const [usuarios] = await db.execute('SELECT id, url_foto_perfil FROM usuario WHERE id = ?', [id]);
     if (usuarios.length === 0) {
@@ -566,28 +617,39 @@ app.delete('/api/usuarios/:id/foto', async (req, res) => {
 });
 
 app.post('/api/usuarios', async (req, res) => {
+  const { nome, email, senha, documento, nome_organizacao, telefone } = req.body;
+  // O cadastro pelo site cria só usuário (1), organizador (2) ou fornecedor (3). Contas de
+  // administração são criadas pelo script server/scripts/criar-admin.js (etapa 6).
+  const tipo_perfil = Number(req.body.tipo_perfil);
+
+  if (!nome || !email || !senha || !req.body.tipo_perfil) {
+    return res.status(400).json({ error: 'Preencha todos os campos obrigatórios.' });
+  }
+  if (![1, 2, 3].includes(tipo_perfil)) {
+    return res.status(400).json({ error: 'Escolha o tipo de conta: usuário, organizador ou fornecedor.' });
+  }
+  if (sessoes.limitarTentativas(req, email).bloqueado) {
+    return res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos.', code: 'RATE_LIMIT' });
+  }
+
   const connection = await db.getConnection();
+  let usuarioId;
   try {
     await connection.beginTransaction();
-
-    const { nome, email, senha, tipo_perfil, documento, nome_organizacao, telefone } = req.body;
-
-    if (!nome || !email || !senha || !tipo_perfil) {
-      return res.status(400).json({ error: 'Preencha todos os campos obrigatórios.' });
-    }
 
     const saltRounds = 10;
     const senha_hash = await bcrypt.hash(senha, saltRounds);
 
+    // Conta de usuário é aprovada na hora; organizador e fornecedor aguardam a administração.
     const [userResult] = await connection.execute(
-      `INSERT INTO usuario (nome, email, senha_hash, tipo_perfil, status_aprovacao) 
-       VALUES (?, ?, ?, ?, 'P')`,
-      [nome, email, senha_hash, tipo_perfil]
+      `INSERT INTO usuario (nome, email, senha_hash, tipo_perfil, status_aprovacao)
+       VALUES (?, ?, ?, ?, ?)`,
+      [nome, email, senha_hash, tipo_perfil, tipo_perfil === 1 ? 'A' : 'P']
     );
 
-    const usuarioId = userResult.insertId;
+    usuarioId = userResult.insertId;
 
-    if (tipo_perfil === 2 || tipo_perfil === '2') {
+    if (tipo_perfil === 2) {
       const isCnpj = documento && documento.length > 11;
       await connection.execute(
         `INSERT INTO organizador_detalhes (usuario_id, nome_organizacao, telefone, cpf, cnpj) 
@@ -600,7 +662,7 @@ app.post('/api/usuarios', async (req, res) => {
           isCnpj ? documento : null
         ]
       );
-    } else if (tipo_perfil === 3 || tipo_perfil === '3') {
+    } else if (tipo_perfil === 3) {
       const isCnpj = documento && documento.length > 11;
       await connection.execute(
         `INSERT INTO fornecedor_detalhes (usuario_id, nome_fantasia, telefone, cpf, cnpj) 
@@ -616,24 +678,31 @@ app.post('/api/usuarios', async (req, res) => {
     }
 
     await connection.commit();
-    connection.release();
-
-    res.status(201).json({ 
-      message: 'Usuário cadastrado com sucesso!', 
-      usuarioId 
-    });
-
   } catch (error) {
-    await connection.rollback();
-    connection.release();
+    await connection.rollback().catch(() => {});
 
     if (error.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ error: 'Este e-mail ou documento já está cadastrado.' });
     }
 
     console.error('Erro ao cadastrar usuário:', error);
-    res.status(500).json({ error: 'Erro interno ao realizar o cadastro.' });
+    return res.status(500).json({ error: 'Erro interno ao realizar o cadastro.' });
+  } finally {
+    connection.release();
   }
+
+  // A conta nova já entra logada, como o site espera depois do cadastro.
+  let sessao = {};
+  try {
+    sessao = await sessoes.criarSessao(req, res, usuarioId);
+  } catch (error) {
+    console.error('Cadastro concluído, mas a sessão não foi criada (aplique MIGRACAO_SESSAO_LOGIN.sql):', error);
+  }
+  res.status(201).json({
+    message: 'Usuário cadastrado com sucesso!',
+    usuarioId,
+    ...sessao,
+  });
 });
 
 app.post('/api/login', async (req, res) => {
@@ -644,48 +713,48 @@ app.post('/api/login', async (req, res) => {
       return res.status(400).json({ error: 'E-mail e senha são obrigatórios.' });
     }
 
-    // 1. Buscar o utilizador pelo e-mail
+    const limite = sessoes.limitarTentativas(req, email);
+    if (limite.bloqueado) {
+      return res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos.', code: 'RATE_LIMIT' });
+    }
+
     const [rows] = await db.execute(
-      `SELECT id, nome, email, senha_hash, tipo_perfil, url_foto_perfil FROM usuario WHERE email = ?`,
+      `SELECT id, senha_hash FROM usuario WHERE email = ?`,
       [email]
     );
 
-    if (rows.length === 0) {
-      return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
-    }
-
-    const usuario = rows[0];
-
-    // Permite comparar senha com hash bcrypt ou texto plano (caso registros tenham sido inseridos manualmente no banco)
-    const senhaValida =
-      usuario.senha_hash === senha ||
-      (await bcrypt.compare(senha, usuario.senha_hash).catch(() => false));
-
+    // A conferência leva o mesmo tempo com ou sem conta, para não revelar quais e-mails existem.
+    const senhaValida = await sessoes.conferirSenha(senha, rows[0]);
     if (!senhaValida) {
       return res.status(401).json({ error: 'E-mail ou senha inválidos.' });
     }
 
-    const tiposMap = {
-      1: 'comprador',
-      2: 'organizador',
-      3: 'fornecedor',
-      4: 'admin'
-    };
+    sessoes.liberarTentativas(limite.chave);
+    const { user, csrfToken } = await sessoes.criarSessao(req, res, rows[0].id);
 
     res.json({
       message: 'Login realizado com sucesso!',
-      user: {
-        id: usuario.id,
-        nome: usuario.nome,
-        email: usuario.email,
-        foto: usuario.url_foto_perfil || null,
-        tipo_perfil: usuario.tipo_perfil,
-        role: tiposMap[usuario.tipo_perfil] || 'comprador'
-      }
+      user,
+      csrfToken,
     });
   } catch (error) {
     console.error('Erro ao realizar login:', error);
     res.status(500).json({ error: 'Erro interno ao realizar login.' });
+  }
+});
+
+// Diz ao site quem está logado neste navegador (ou null), junto com o token CSRF da sessão.
+app.get('/api/sessao', (req, res) => {
+  res.json({ user: req.user, csrfToken: req.user ? req.csrfToken : null });
+});
+
+app.post('/api/logout', async (req, res) => {
+  try {
+    await sessoes.encerrarSessao(req, res);
+    res.status(204).end();
+  } catch (error) {
+    console.error('Erro ao encerrar a sessão:', error);
+    res.status(500).json({ error: 'Erro interno ao encerrar a sessão.' });
   }
 });
 
@@ -699,14 +768,20 @@ app.post('/api/login', async (req, res) => {
       }
     }
 
-    async function requireUserRole(userId, role, res) {
+    // Por padrão, gravações exigem conta aprovada pela administração (etapa 6); leituras, não.
+    async function requireUserRole(userId, role, res, { aprovada } = {}) {
+      if (!sessoes.exigirPropriaConta(res, userId)) return false;
       const [users] = await db.execute(
         'SELECT id FROM usuario WHERE id = ? AND tipo_perfil = ?',
         [userId, role],
       );
-      if (users.length) return true;
-      res.status(403).json({ error: 'A conta não possui o perfil necessário para esta operação.' });
-      return false;
+      if (!users.length) {
+        res.status(403).json({ error: 'A conta não possui o perfil necessário para esta operação.' });
+        return false;
+      }
+      const exigir = aprovada ?? !['GET', 'HEAD', 'OPTIONS'].includes(res.req.method);
+      if (exigir && !sessoes.exigirAprovacao(res)) return false;
+      return true;
     }
 
     function ticketFromRow(row) {
@@ -723,6 +798,13 @@ app.post('/api/login', async (req, res) => {
         statusCode: row.status,
         status: row.status === 'A' ? 'Ativo' : row.status === 'V' ? 'Utilizado' : 'Cancelado',
         availableForExchange: Boolean(row.availableForExchange),
+        orderId: row.orderId ? Number(row.orderId) : null,
+        refundOnCancel: Boolean(Number(row.refundOnCancel)),
+        cancellable: Boolean(Number(row.cancellable)),
+        // Anunciado para revenda ou com convite de transferência pendente (etapa 4).
+        inResale: Boolean(Number(row.inResale)),
+        // Quando entrou pela portaria (etapa 5).
+        usedAt: row.usedAt || null,
       };
     }
 
@@ -872,7 +954,8 @@ app.post('/api/login', async (req, res) => {
 
       let connection;
       try {
-        if (!(await requireUserRole(supplierId, 3, res))) return;
+        // O perfil pode ser completado enquanto a conta aguarda aprovação.
+        if (!(await requireUserRole(supplierId, 3, res, { aprovada: false }))) return;
         connection = await db.getConnection();
         await connection.beginTransaction();
         const [suppliers] = await connection.execute(
@@ -1022,7 +1105,7 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: 'Informe IDs válidos para organizador, evento e fornecedor.' });
       }
       try {
-        if (!(await requireOrganizer(organizerId, res))) return;
+        if (!(await requireOrganizer(organizerId, res, { aprovada: true }))) return;
         const [events] = await db.execute(
           'SELECT id FROM evento WHERE id = ? AND organizador_id = ?',
           [eventId, organizerId],
@@ -1053,7 +1136,7 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: 'Informe IDs válidos para organizador, evento e fornecedor.' });
       }
       try {
-        if (!(await requireOrganizer(organizerId, res))) return;
+        if (!(await requireOrganizer(organizerId, res, { aprovada: true }))) return;
         const [events] = await db.execute(
           'SELECT id FROM evento WHERE id = ? AND organizador_id = ?',
           [eventId, organizerId],
@@ -1459,11 +1542,18 @@ app.post('/api/login', async (req, res) => {
         const [rows] = await db.execute(
           `SELECT i.id, i.codigo_ingresso AS code, i.evento_id AS eventId,
                   i.tipo_ingresso AS type, i.preco AS price, i.status,
-                  i.disponivel_troca AS availableForExchange,
+                  i.disponivel_troca AS availableForExchange, i.pedido_id AS orderId,
+                  (p.usuario_id IS NOT NULL AND p.usuario_id = i.dono_atual_id
+                    AND ${SQL_NUNCA_REPASSADO('i')}) AS refundOnCancel,
+                  ${SQL_EM_REPASSE('i')} AS inResale,
+                  (e.data_inicio > CURRENT_DATE) AS cancellable,
                   e.titulo AS eventTitle, e.imagem_capa_url AS image,
                   DATE_FORMAT(e.data_inicio, '%Y-%m-%d') AS eventDate,
-                  e.\`local\` AS location
+                  e.\`local\` AS location,
+                  DATE_FORMAT(ep.entrou_em, '%Y-%m-%dT%H:%i:%sZ') AS usedAt
              FROM ingresso i JOIN evento e ON e.id = i.evento_id
+             LEFT JOIN pedido p ON p.id = i.pedido_id
+             LEFT JOIN entrada_portaria ep ON ep.ingresso_id = i.id
             WHERE i.dono_atual_id = ?
             ORDER BY i.data_compra DESC, i.id DESC`,
           [userId],
@@ -1485,65 +1575,36 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: 'Informe evento, tipo de ingresso e quantidade válidos (1 a 6).' });
       }
 
+      // Compra direta mantida por compatibilidade: vira um pedido já pago (pedidos.js).
       let connection;
       try {
         if (!(await requireUserRole(userId, 1, res))) return;
         connection = await db.getConnection();
         await connection.beginTransaction();
-        const [events] = await connection.execute(
-          `SELECT id, titulo AS eventTitle, imagem_capa_url AS image,
-                  DATE_FORMAT(data_inicio, '%Y-%m-%d') AS eventDate,
-                  \`local\` AS location, capacidade AS capacity, preco_base AS price
-             FROM evento
-            WHERE id = ? AND status = 'Publicado' AND data_fim >= CURRENT_DATE
-            FOR UPDATE`,
-          [eventId],
-        );
-        if (!events.length) {
-          await connection.rollback();
-          return res.status(404).json({ error: 'Evento não encontrado ou indisponível para reserva.' });
-        }
-        const event = events[0];
-        const [counts] = await connection.execute(
-          `SELECT COUNT(*) AS sold FROM ingresso
-            WHERE evento_id = ? AND status = 'A'`,
-          [eventId],
-        );
-        const sold = Number(counts[0].sold);
-        if (event.capacity !== null && quantity > Number(event.capacity) - sold) {
-          await connection.rollback();
-          return res.status(409).json({ error: 'Não há ingressos suficientes para a quantidade solicitada.' });
-        }
-
-        const unitPriceCents = Math.round(Number(event.price) * (type === 'Meia-entrada' ? 50 : 100));
-        if (!Number.isSafeInteger(unitPriceCents) || unitPriceCents < 0 || unitPriceCents > 9999999999) {
-          await connection.rollback();
-          return res.status(400).json({ error: 'O preço cadastrado para o evento é inválido.' });
-        }
-        const ticketIds = [];
-        for (let index = 0; index < quantity; index += 1) {
-          const code = `TT-${eventId}-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
-          const [result] = await connection.execute(
-            `INSERT INTO ingresso
-              (codigo_ingresso, evento_id, dono_atual_id, tipo_ingresso, preco, status, disponivel_troca)
-             VALUES (?, ?, ?, ?, ?, 'A', FALSE)`,
-            [code, eventId, userId, type, unitPriceCents / 100],
-          );
-          ticketIds.push(result.insertId);
-        }
+        const ticketIds = await pedidos.comprarDireto(connection, {
+          usuarioId: userId, eventoId: eventId, tipo: type, quantidade: quantity,
+        });
         const placeholders = ticketIds.map(() => '?').join(', ');
         const [rows] = await connection.execute(
           `SELECT i.id, i.codigo_ingresso AS code, i.evento_id AS eventId,
                   i.tipo_ingresso AS type, i.preco AS price, i.status,
-                  i.disponivel_troca AS availableForExchange,
-                  ? AS eventTitle, ? AS image, ? AS eventDate, ? AS location
-             FROM ingresso i WHERE i.id IN (${placeholders}) ORDER BY i.id`,
-          [event.eventTitle, event.image, event.eventDate, event.location, ...ticketIds],
+                  i.disponivel_troca AS availableForExchange, i.pedido_id AS orderId,
+                  (p.usuario_id IS NOT NULL AND p.usuario_id = i.dono_atual_id
+                    AND ${SQL_NUNCA_REPASSADO('i')}) AS refundOnCancel,
+                  ${SQL_EM_REPASSE('i')} AS inResale,
+                  (e.data_inicio > CURRENT_DATE) AS cancellable,
+                  e.titulo AS eventTitle, e.imagem_capa_url AS image,
+                  DATE_FORMAT(e.data_inicio, '%Y-%m-%d') AS eventDate, e.\`local\` AS location
+             FROM ingresso i JOIN evento e ON e.id = i.evento_id
+             LEFT JOIN pedido p ON p.id = i.pedido_id
+            WHERE i.id IN (${placeholders}) ORDER BY i.id`,
+          ticketIds,
         );
         await connection.commit();
         res.status(201).json({ tickets: rows.map(ticketFromRow), simulated: true });
       } catch (error) {
         await rollbackTransaction(connection);
+        if (error instanceof ErroPedido) return res.status(error.status).json({ error: error.message });
         console.error('Erro ao criar reserva simulada:', error);
         res.status(500).json({ error: 'Erro interno ao salvar os ingressos.' });
       } finally {
@@ -1560,34 +1621,13 @@ app.post('/api/login', async (req, res) => {
         if (!(await requireUserRole(userId, 1, res))) return;
         connection = await db.getConnection();
         await connection.beginTransaction();
-        const [tickets] = await connection.execute(
-          `SELECT id, status FROM ingresso
-            WHERE id = ? AND dono_atual_id = ? FOR UPDATE`,
-          [ticketId, userId],
-        );
-        if (!tickets.length) {
-          await connection.rollback();
-          return res.status(404).json({ error: 'Ingresso não encontrado nesta conta.' });
-        }
-        if (tickets[0].status !== 'A') {
-          await connection.rollback();
-          return res.status(409).json({ error: 'Somente ingressos ativos podem ser cancelados.' });
-        }
-        await connection.execute(
-          `UPDATE troca_ingresso SET status = 'Cancelada', data_resposta = CURRENT_TIMESTAMP
-            WHERE status = 'Pendente'
-              AND (ingresso_solicitado_id = ? OR ingresso_ofertado_id = ?)`,
-          [ticketId, ticketId],
-        );
-        await connection.execute(
-          `UPDATE ingresso SET status = 'C', disponivel_troca = FALSE
-            WHERE id = ? AND dono_atual_id = ?`,
-          [ticketId, userId],
-        );
+        // Cancela trocas pendentes e, se o ingresso foi comprado por quem o possui, registra o estorno.
+        await pedidos.cancelarIngresso(connection, { ingressoId: ticketId, usuarioId: userId });
         await connection.commit();
         res.status(204).end();
       } catch (error) {
         await rollbackTransaction(connection);
+        if (error instanceof ErroPedido) return res.status(error.status).json({ error: error.message });
         console.error('Erro ao cancelar ingresso simulado:', error);
         res.status(500).json({ error: 'Erro interno ao cancelar o ingresso.' });
       } finally {
@@ -1651,6 +1691,12 @@ app.post('/api/login', async (req, res) => {
         if (tickets[0].status !== 'A') {
           await connection.rollback();
           return res.status(409).json({ error: 'Somente ingressos ativos podem ser oferecidos para troca.' });
+        }
+        // Revenda/transferência (etapa 4) e troca não podem acontecer ao mesmo tempo no mesmo ingresso.
+        const resaleLock = available ? await pedidos.bloqueioDeRepasse(connection, ticketId) : null;
+        if (resaleLock) {
+          await connection.rollback();
+          return res.status(409).json({ error: resaleLock });
         }
         if (!available) {
           await connection.execute(
@@ -1757,6 +1803,12 @@ app.post('/api/login', async (req, res) => {
           await connection.rollback();
           return res.status(409).json({ error: 'Um dos ingressos não está mais disponível para troca.' });
         }
+        const resaleLock = (await pedidos.bloqueioDeRepasse(connection, offeredTicketId)) ||
+          (await pedidos.bloqueioDeRepasse(connection, requestedTicketId));
+        if (resaleLock) {
+          await connection.rollback();
+          return res.status(409).json({ error: resaleLock });
+        }
         const [pending] = await connection.execute(
           `SELECT id FROM troca_ingresso
             WHERE status = 'Pendente'
@@ -1818,7 +1870,7 @@ app.post('/api/login', async (req, res) => {
         const offeredTicketId = Number(offer.offeredTicketId);
         const requesterId = Number(offer.requesterId);
         const [tickets] = await connection.execute(
-          `SELECT id, dono_atual_id AS ownerId, status, disponivel_troca AS available
+          `SELECT id, dono_atual_id AS ownerId, status, disponivel_troca AS available, evento_id AS eventId
              FROM ingresso WHERE id IN (?, ?) ORDER BY id FOR UPDATE`,
           [requestedTicketId, offeredTicketId],
         );
@@ -1835,12 +1887,24 @@ app.post('/api/login', async (req, res) => {
             await connection.rollback();
             return res.status(409).json({ error: 'Os ingressos não estão mais disponíveis para concluir a troca.' });
           }
+          const resaleLock = (await pedidos.bloqueioDeRepasse(connection, requestedTicketId)) ||
+            (await pedidos.bloqueioDeRepasse(connection, offeredTicketId));
+          if (resaleLock) {
+            await connection.rollback();
+            return res.status(409).json({ error: resaleLock });
+          }
+          // Cada ingresso trocado ganha código novo: o dono anterior não entra mais com ele (etapa 5).
           await connection.execute(
             `UPDATE ingresso
                 SET dono_atual_id = CASE id WHEN ? THEN ? WHEN ? THEN ? END,
+                    codigo_ingresso = CASE id WHEN ? THEN ? WHEN ? THEN ? END,
                     disponivel_troca = FALSE
               WHERE id IN (?, ?)`,
-            [requestedTicketId, requesterId, offeredTicketId, userId, requestedTicketId, offeredTicketId],
+            [
+              requestedTicketId, requesterId, offeredTicketId, userId,
+              requestedTicketId, novoCodigo(requested.eventId), offeredTicketId, novoCodigo(offered.eventId),
+              requestedTicketId, offeredTicketId,
+            ],
           );
           await connection.execute(
             `UPDATE troca_ingresso
@@ -2062,7 +2126,7 @@ app.post('/api/login', async (req, res) => {
         return res.status(400).json({ error: 'Informe IDs válidos e um status permitido para a proposta.' });
       }
       try {
-        if (!(await requireOrganizer(organizerId, res))) return;
+        if (!(await requireOrganizer(organizerId, res, { aprovada: true }))) return;
         const [result] = await db.execute(
           `UPDATE proposta p
              JOIN evento e ON e.id = p.evento_id
@@ -2094,15 +2158,16 @@ app.post('/api/login', async (req, res) => {
       if (!userId || typeof senhaAtual !== 'string' || typeof novaSenha !== 'string' || novaSenha.length < 8) {
         return res.status(400).json({ error: 'Informe a senha atual e uma nova senha com pelo menos 8 caracteres.' });
       }
+      if (!sessoes.exigirPropriaConta(res, userId)) return;
       try {
-        const [rows] = await db.execute('SELECT senha_hash FROM usuario WHERE id = ?', [userId]);
+        const [rows] = await db.execute('SELECT id, senha_hash FROM usuario WHERE id = ?', [userId]);
         if (!rows.length) return res.status(404).json({ error: 'Usuário não encontrado.' });
-        const currentMatches =
-          rows[0].senha_hash === senhaAtual ||
-          (await bcrypt.compare(senhaAtual, rows[0].senha_hash).catch(() => false));
+        const currentMatches = await sessoes.conferirSenha(senhaAtual, rows[0]);
         if (!currentMatches) return res.status(400).json({ error: 'A senha atual está incorreta.' });
         const hash = await bcrypt.hash(novaSenha, 10);
         await db.execute('UPDATE usuario SET senha_hash = ? WHERE id = ?', [hash, userId]);
+        // As outras sessões abertas desta conta deixam de valer; a atual continua.
+        await sessoes.encerrarOutrasSessoes(req, userId);
         res.json({ message: 'Senha atualizada com sucesso.' });
       } catch (error) {
         console.error('Erro ao atualizar senha:', error);
@@ -2110,6 +2175,51 @@ app.post('/api/login', async (req, res) => {
       }
     });
 
-    app.listen(PORT, () => {
-      console.log(`Servidor rodando na porta ${PORT}`);
-    });
+    // Pedidos, pagamento simulado, cancelamento e estorno (etapa 3, pedidos.js).
+    pedidos.registrarRotas(app);
+
+    // Abre a porta só quando executado diretamente (node server.js); os testes importam o app.
+    // O Express 5 chama esta função também quando a porta falha: antes, a mensagem de sucesso
+    // aparecia mesmo com a porta ocupada, e o site continuava falando com a API antiga.
+    if (require.main === module) {
+      app.listen(PORT, (erro) => {
+        if (erro) {
+          console.error(
+            erro.code === 'EADDRINUSE'
+              ? `A porta ${PORT} já está em uso. Provavelmente há outra API aberta (uma janela antiga do TrocaTicket, ` +
+                  'outra pasta ou outra versão do projeto). Enquanto ela estiver aberta, o site continua falando com ela. ' +
+                  'Feche-a e inicie esta API de novo.'
+              : `Não foi possível abrir a porta ${PORT}: ${erro.message}`,
+          );
+          process.exit(1);
+        }
+        console.log(`API do TrocaTicket rodando em http://127.0.0.1:${PORT}/api`);
+        for (const linha of config.descrever()) console.log(linha);
+        conferirBanco();
+      });
+    }
+
+    // Diagnóstico ao iniciar: a API continua no ar mesmo sem banco (o MySQL pode ligar depois).
+    async function conferirBanco() {
+      const alvo = config.configBanco();
+      try {
+        const [[{ versao }]] = await db.query('SELECT VERSION() AS versao');
+        const [tabelas] = await db.query(
+          `SELECT table_name AS nome FROM information_schema.tables
+            WHERE table_schema = DATABASE() AND table_name IN ('usuario', 'sessao', 'aprovacao_conta')`,
+        );
+        if (tabelas.length < 3) {
+          console.warn(
+            `Banco ${alvo.database} conectado (${versao}), mas faltam tabelas do projeto. ` +
+              'Prepare o banco com o iniciador ou com "npm run preparar-banco".',
+          );
+        } else {
+          console.log(`Banco conectado: ${alvo.database} em ${alvo.host}:${alvo.port} (${versao}).`);
+        }
+      } catch (erro) {
+        console.error(`Sem acesso ao banco: ${config.explicarErroBanco(erro, alvo)}`);
+        console.error('A API continua aberta, mas login e dados falham até o banco responder. Se corrigir server/.env, reinicie a API.');
+      }
+    }
+
+    module.exports = app;

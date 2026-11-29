@@ -1,14 +1,16 @@
 import React from 'react';
 import { Link } from 'react-router';
 import Events from '../components/Events';
-import '../home.css'
-
+import Icon from '../components/Icon';
+import PapoBanner from '../components/PapoBanner';
+import { t } from '../i18n';
 const profiles = [
   {
     id: 'comprador',
     tag: 'Participante',
-    name: 'Comprador',
-    icon: '♧',
+    name: 'Usuário',
+    cta: 'Seja um Usuário',
+    icon: 'ticket',
     description: 'Compre, troque ou revenda ingressos sem risco de golpes.',
     features: [
       'Compre ingressos para os seus eventos favoritos',
@@ -20,7 +22,8 @@ const profiles = [
     id: 'organizador',
     tag: 'Produtores',
     name: 'Organizador',
-    icon: '⚑',
+    cta: 'Seja um Organizador',
+    icon: 'megaphone',
     description:
       'Organize seus eventos, anuncie e se conecte com fornecedores na nossa própria plataforma.',
     features: [
@@ -33,7 +36,8 @@ const profiles = [
     id: 'fornecedor',
     tag: 'Fornecedores B2B',
     name: 'Fornecedor',
-    icon: '▣',
+    cta: 'Seja um Fornecedor',
+    icon: 'box',
     description: 'Se conecte com organizadores de evento e ofereça serviços e insumos.',
     features: [
       'Publique seus serviços e insumos para os organizadores',
@@ -41,98 +45,65 @@ const profiles = [
     ],
   },
 ];
-
 export default function Home() {
   return (
     <>
-      <section className="hero">
+        <section className="hero hero-full">
         <div className="hero-content">
           <p className="hero-badge">
-            <span /> Troca e compra segura de ingressos
+            <span /> {t('Troca e compra segura de ingressos')}
           </p>
           <h1>
-            Compre e troque ingressos para
-            <br className="desktop-break" /> seus eventos{' '}
-            <em className="breathing-glow">favoritos!</em>
+            {t('Compre e troque ingressos para')}
+            <br className="desktop-break" /> {t('seus eventos')} <em>{t('favoritos!')}</em>
           </h1>
           <p className="hero-description">
-            Compre e transfira seus ingressos em poucos cliques com qualquer pessoa.
+            {t('Compre e transfira seus ingressos em poucos cliques com qualquer pessoa.')}
           </p>
           <div className="hero-actions">
             <Link to="/cadastro" className="button primary">
-              Começar Gratuitamente <span aria-hidden="true">→</span>
+              {t('Comece na TrocaTicket')} <Icon name="arrow" size={18} />
             </Link>
-            <a className="button secondary" href="#como-funciona">
-              ♧ Como funciona
+            <a className="button secondary" href="#profiles">
+              <Icon name="shield" size={18} /> {t('Como funciona?')}
             </a>
           </div>
         </div>
       </section>
-
-      <section className="profiles section" aria-labelledby="profiles-title">
+      <section id="profiles" className="profiles section" aria-labelledby="profiles-title">
         <div className="section-heading">
-          <p className="eyebrow">Acesso multi-perfil</p>
-          <h2 id="profiles-title">Como você quer usar o Troca Ticket?</h2>
-          <p>Soluções desenhadas para participantes, organizadores e fornecedores.</p>
+          <p className="eyebrow">{t('Acesso multi-perfil')}</p>
+          <h2 id="profiles-title">{t('Como você quer usar o Troca Ticket?')}</h2>
+          <p>{t('Soluções desenhadas para usuários, organizadores e fornecedores.')}</p>
         </div>
         <div className="grid">
           {profiles.map((profile) => (
             <article className={`profile-card ${profile.id}`} key={profile.id}>
               <div className="profile-top">
                 <span className="profile-icon" aria-hidden="true">
-                  {profile.icon}
+                  <Icon name={profile.icon} />
                 </span>
-                <span className="profile-tag">{profile.tag}</span>
+                <span className="profile-tag">{t(profile.tag)}</span>
               </div>
-              <h3>{profile.name}</h3>
-              <p>{profile.description}</p>
+              <h3>{t(profile.name)}</h3>
+              <p>{t(profile.description)}</p>
               <ul>
                 {profile.features.map((feature) => (
                   <li key={feature}>
-                    <span aria-hidden="true">✓</span>
-                    {feature}
+                    <Icon name="check" size={15} />
+                    {t(feature)}
                   </li>
                 ))}
               </ul>
               <Link className="button dark" to={`/cadastro?perfil=${profile.id}`}>
-                Seja um {profile.name}
+                {t(profile.cta)}
               </Link>
             </article>
           ))}
         </div>
       </section>
-
-      <section id="como-funciona" className="how section">
-        <div className="section-heading">
-          <p className="eyebrow purple">Simplicidade & velocidade</p>
-          <h2>Como a TROCATICKET funciona?</h2>
-          <p>Protegendo comprador e vendedor do anúncio até o acesso ao evento.</p>
-        </div>
-        <div className="grid">
-          {[
-            [
-              'Organizador',
-              'O organizador define as informações do evento, seleciona fornecedores, marca a data dele e publica na plataforma.',
-            ],
-            [
-              'Usuários',
-              'O usuário pode selecionar eventos que deseja ir, comprar, trocar e vender ingressos com outros usuários da plataforma, além de poder avaliar eventos que já passaram.',
-            ],
-            [
-              'Fornecedor',
-              'O fornecedor pode criar anúncios com seus produtos e serviços para que os organizadores adicionem a seus eventos.',
-            ],
-          ].map(([title, description], index) => (
-            <article className="step" key={title}>
-              <span className="step-number">{index + 1}</span>
-              <h3>{title}</h3>
-              <p>{description}</p>
-            </article>
-          ))}
-        </div>
-      </section>
-
       <Events />
+      <PapoBanner to="/cadastro" />
     </>
   );
 }

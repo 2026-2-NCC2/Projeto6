@@ -4,7 +4,11 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "nodemon server.js"
+    "dev": "nodemon server.js",
+    "start": "node server.js",
+    "test": "node --test tests/*.test.js",
+    "preparar-banco": "node scripts/preparar-banco.js",
+    "criar-admin": "node scripts/criar-admin.js"
   },
   "keywords": [],
   "author": "",

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { useStore } from '../context/Store';
 import { Community } from './Participant';
+import { t } from '../i18n';
 
 /**
  * O fórum permanece isolado em iframe, mas recebe a identidade ativa do site.
@@ -31,20 +32,6 @@ export default function ForumPage() {
 
   useEffect(() => {
     if (isAuthenticated) return undefined;
-    const aplicarTema = (dark) => {
-      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-      try {
-        localStorage.setItem('trocaticket-theme', dark ? 'dark' : 'light');
-      } catch {}
-    };
-    const temaSalvo = (() => {
-      try {
-        return localStorage.getItem('trocaticket-theme') === 'dark';
-      } catch {
-        return false;
-      }
-    })();
-    aplicarTema(temaSalvo);
     const aoReceber = (event) => {
       if (event.origin !== window.location.origin) return;
       if (event.data?.type === 'TROCATICKET_FORUM_BACK') {
@@ -58,11 +45,10 @@ export default function ForumPage() {
       if (event.data?.type === 'TROCATICKET_FORUM_READY') {
         enviarIdentidade();
         frame.current?.contentWindow?.postMessage(
-          { type: 'TROCATICKET_SET_THEME', dark: temaSalvo },
+          { type: 'TROCATICKET_SET_THEME', dark: document.documentElement.dataset.theme === 'dark' },
           window.location.origin,
         );
       }
-      if (event.data?.type === 'TROCATICKET_THEME_CHANGED') aplicarTema(Boolean(event.data.dark));
     };
     window.addEventListener('message', aoReceber);
     enviarIdentidade();
@@ -74,27 +60,30 @@ export default function ForumPage() {
   }
 
   return (
-    <iframe
-      ref={frame}
-      className="forum-frame"
-      src="/forum/index.html"
-      title="Comunidade TrocaTicket — Fórum"
-      loading="eager"
-      referrerPolicy="strict-origin-when-cross-origin"
-      onLoad={() => {
-        enviarIdentidade();
-        const dark = (() => {
-          try {
-            return localStorage.getItem('trocaticket-theme') === 'dark';
-          } catch {
-            return false;
-          }
-        })();
-        frame.current?.contentWindow?.postMessage(
-          { type: 'TROCATICKET_SET_THEME', dark },
-          window.location.origin,
-        );
-      }}
-    />
+    <>
+      <h1 className="sr-only">{t('Troca-Papo — fórum da comunidade TrocaTicket')}</h1>
+      <iframe
+        ref={frame}
+        className="forum-frame"
+        src="/forum/index.html"
+        title={t('Troca-Papo — fórum da comunidade TrocaTicket')}
+        loading="eager"
+        referrerPolicy="strict-origin-when-cross-origin"
+        onLoad={() => {
+          enviarIdentidade();
+          const dark = (() => {
+            try {
+              return localStorage.getItem('trocaticket-theme') === 'dark';
+            } catch {
+              return false;
+            }
+          })();
+          frame.current?.contentWindow?.postMessage(
+            { type: 'TROCATICKET_SET_THEME', dark },
+            window.location.origin,
+          );
+        }}
+      />
+    </>
   );
 }
